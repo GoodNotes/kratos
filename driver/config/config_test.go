@@ -1098,6 +1098,24 @@ func TestPasswordlessCode(t *testing.T) {
 	assert.True(t, conf.SelfServiceCodeStrategy(ctx).PasswordlessEnabled)
 }
 
+func TestLoginCodeEnumerationConfig(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	conf := config.MustNew(t, logrusx.New("", ""), os.Stderr, &contextx.Default{},
+		configx.WithConfigFiles("stub/.kratos.yaml"),
+	)
+	require.False(t, conf.SecurityAccountEnumerationMitigate(ctx))
+	require.Equal(t, 500*time.Millisecond, conf.SecurityAccountEnumerationLoginCodeMinimumDuration(ctx))
+
+	conf.MustSet(ctx, config.ViperKeySecurityAccountEnumerationMitigate, true)
+	conf.MustSet(ctx, config.ViperKeySecurityLoginCodeMinimumDuration, "1s250ms")
+	require.True(t, conf.SecurityAccountEnumerationMitigate(ctx))
+	require.Equal(t, 1250*time.Millisecond, conf.SecurityAccountEnumerationLoginCodeMinimumDuration(ctx))
+
+	conf.MustSet(ctx, config.ViperKeySecurityLoginCodeMinimumDuration, "0ms")
+	require.Zero(t, conf.SecurityAccountEnumerationLoginCodeMinimumDuration(ctx))
+}
+
 func TestChangeMinPasswordLength(t *testing.T) {
 	t.Parallel()
 	t.Run("case=must fail on minimum password length below enforced minimum", func(t *testing.T) {

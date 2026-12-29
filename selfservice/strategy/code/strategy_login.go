@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
+	"time"
 
 	"go.opentelemetry.io/otel/attribute"
 
@@ -225,15 +226,19 @@ func (s *Strategy) Login(w http.ResponseWriter, r *http.Request, f *login.Flow, 
 
 	// By Default the flow should be in the 'choose method' state.
 	SetDefaultFlowState(f, p.Resend)
+	started := time.Now()
 
 	switch f.GetState() {
 	case flow.StateChooseMethod:
-		if err := s.loginSendCode(ctx, w, r, f, &p, sess); err != nil {
+		if err := s.loginSendCode(ctx, w, r, f, &p, sess, started); err != nil {
 			return nil, s.HandleLoginError(r, f, &p, err)
 		}
 		return nil, nil
 	case flow.StateEmailSent:
 		i, err := s.loginVerifyCode(ctx, f, &p, sess)
+		if delayErr := s.waitForLoginCodeResponse(ctx, f, started); delayErr != nil {
+			return nil, delayErr
+		}
 		if err != nil {
 			return nil, s.HandleLoginError(r, f, &p, err)
 		}
@@ -378,7 +383,44 @@ func (s *Strategy) findIdentityForIdentifier(ctx context.Context, identifier str
 	return i, addresses, nil
 }
 
-func (s *Strategy) loginSendCode(ctx context.Context, w http.ResponseWriter, r *http.Request, f *login.Flow, p *updateLoginFlowWithCodeMethod, sess *session.Session) (err error) {
+func (s *Strategy) mitigateLoginCodeEnumeration(ctx context.Context, f *login.Flow) bool {
+	return f.RequestedAAL == identity.AuthenticatorAssuranceLevel1 && !f.Refresh && s.deps.Config().SecurityAccountEnumerationMitigate(ctx)
+}
+
+func (s *Strategy) findLoginIdentity(ctx context.Context, f *login.Flow, identifier string, sess *session.Session) (*identity.Identity, []Address, error) {
+	i, addresses, err := s.findIdentityForIdentifier(ctx, identifier, f.RequestedAAL, sess)
+	if err != nil && s.mitigateLoginCodeEnumeration(ctx, f) {
+		var validationError *schema.ValidationError
+		if errors.As(err, &validationError) && lo.ContainsBy(validationError.Messages, func(message text.Message) bool {
+			return message.ID == text.ErrorValidationNoCodeUser
+		}) {
+			// No addresses means no code or email is created. Verification still uses
+			// the normal flow attempt counter, but cannot match a real identity's code.
+			return &identity.Identity{}, nil, nil
+		}
+	}
+	return i, addresses, err
+}
+
+func (s *Strategy) waitForLoginCodeResponse(ctx context.Context, f *login.Flow, started time.Time) error {
+	if !s.mitigateLoginCodeEnumeration(ctx, f) {
+		return nil
+	}
+	remaining := s.deps.Config().SecurityAccountEnumerationLoginCodeMinimumDuration(ctx) - time.Since(started)
+	if remaining <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(remaining)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *Strategy) loginSendCode(ctx context.Context, w http.ResponseWriter, r *http.Request, f *login.Flow, p *updateLoginFlowWithCodeMethod, sess *session.Session, started time.Time) (err error) {
 	ctx, span := s.deps.Tracer(ctx).Tracer().Start(ctx, "selfservice.strategy.code.strategy.loginSendCode")
 	defer otelx.End(span, &err)
 
@@ -386,7 +428,7 @@ func (s *Strategy) loginSendCode(ctx context.Context, w http.ResponseWriter, r *
 		cmp.Or(p.Identifier, p.Address),
 	)
 
-	i, addresses, err := s.findIdentityForIdentifier(ctx, p.Identifier, f.RequestedAAL, sess)
+	i, addresses, err := s.findLoginIdentity(ctx, f, p.Identifier, sess)
 	if err != nil {
 		return err
 	}
@@ -417,6 +459,9 @@ func (s *Strategy) loginSendCode(ctx context.Context, w http.ResponseWriter, r *
 
 	f.Active = identity.CredentialsTypeCodeAuth
 	if err = s.deps.LoginFlowPersister().UpdateLoginFlow(ctx, f); err != nil {
+		return err
+	}
+	if err := s.waitForLoginCodeResponse(ctx, f, started); err != nil {
 		return err
 	}
 
@@ -460,7 +505,7 @@ func (s *Strategy) loginVerifyCode(ctx context.Context, f *login.Flow, p *update
 	if f.RequestedAAL == identity.AuthenticatorAssuranceLevel2 {
 		i = sess.Identity
 	} else {
-		i, _, err = s.findIdentityForIdentifier(ctx, p.Identifier, f.RequestedAAL, sess)
+		i, _, err = s.findLoginIdentity(ctx, f, p.Identifier, sess)
 	}
 	if err != nil {
 		return nil, err

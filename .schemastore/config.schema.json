@@ -2898,6 +2898,12 @@
               "type": "boolean",
               "default": false,
               "description": "Mitigate account enumeration by making it harder to figure out if an identifier (email, phone number) exists or not. Enabling this setting degrades user experience. This setting does not mitigate all possible attack vectors yet."
+            },
+            "login_code_minimum_duration": {
+              "type": "string",
+              "pattern": "^([0-9]+(ns|us|ms|s|m|h))+$",
+              "default": "500ms",
+              "description": "Minimum processing duration for passwordless login code requests when account enumeration mitigation is enabled. Set above normal code request latency to reduce timing differences; requests that exceed the minimum are not delayed further. Does not apply to refresh or second-factor logins."
             }
           }
         }
