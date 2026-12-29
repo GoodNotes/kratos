@@ -556,6 +556,209 @@ func TestLoginCodeStrategy(t *testing.T) {
 				})
 			})
 
+			t.Run("case=mitigation keeps code responses independent of account existence", func(t *testing.T) {
+				conf.MustSet(ctx, config.ViperKeySecurityAccountEnumerationMitigate, true)
+				conf.MustSet(ctx, config.ViperKeySecurityLoginCodeMinimumDuration, "30ms")
+				conf.MustSet(ctx, config.ViperKeyCodeConfigMissingCredentialFallbackEnabled, false)
+				t.Cleanup(func() {
+					conf.MustSet(ctx, config.ViperKeySecurityAccountEnumerationMitigate, nil)
+					conf.MustSet(ctx, config.ViperKeySecurityLoginCodeMinimumDuration, nil)
+					conf.MustSet(ctx, config.ViperKeyCodeConfigMissingCredentialFallbackEnabled, nil)
+				})
+
+				normalize := func(t *testing.T, s *state, address, body string) map[string]any {
+					t.Helper()
+					body = strings.ReplaceAll(body, s.flowID, "flow-id")
+					body = strings.ReplaceAll(body, address, "recipient@example.com")
+					var result map[string]any
+					require.NoError(t, json.Unmarshal([]byte(body), &result))
+					for _, field := range []string{"id", "issued_at", "expires_at", "created_at", "updated_at", "request_url"} {
+						delete(result, field)
+					}
+					for _, node := range result["ui"].(map[string]any)["nodes"].([]any) {
+						attributes := node.(map[string]any)["attributes"].(map[string]any)
+						if attributes["name"] == "csrf_token" {
+							attributes["value"] = "csrf-token"
+						}
+					}
+					return result
+				}
+
+				var expected []map[string]any
+				for _, accountType := range []string{"code account", "unknown account", "account without code credentials"} {
+					t.Run(accountType, func(t *testing.T) {
+						address := testhelpers.RandomEmail()
+						var user *identity.Identity
+						if accountType == "code account" {
+							user = createIdentity(ctx, t, reg, false)
+							address = gjson.Get(user.Traits.String(), "email").String()
+						} else if accountType == "account without code credentials" {
+							user = identity.NewIdentity(config.DefaultIdentityTraitsSchemaID)
+							user.Traits = identity.Traits(fmt.Sprintf(`{"tos":true,"email":%q}`, address))
+							user.Credentials = map[identity.CredentialsType]identity.Credentials{
+								identity.CredentialsTypePassword: {Type: identity.CredentialsTypePassword, Identifiers: []string{address}, Config: sqlxx.JSONRawMessage(`{}`)},
+							}
+							require.NoError(t, reg.PrivilegedIdentityPool().CreateIdentities(ctx, user))
+						}
+						s := createLoginFlowWithIdentity(ctx, t, public, tc.apiType, user)
+						var responses []map[string]any
+						record := func(t *testing.T, s *state, body string, response *http.Response) {
+							t.Helper()
+							if tc.apiType == ApiTypeBrowser {
+								require.Equal(t, http.StatusOK, response.StatusCode, body)
+							} else {
+								require.Equal(t, http.StatusBadRequest, response.StatusCode, body)
+							}
+							require.Empty(t, gjson.Get(body, "session_token").String())
+							responses = append(responses, normalize(t, s, address, body))
+						}
+						for _, resend := range []bool{false, true} {
+							started := time.Now()
+							submitLogin(ctx, t, s, tc.apiType, func(v *url.Values) {
+								v.Set("identifier", address)
+								if resend {
+									v.Set("resend", "code")
+								}
+							}, false, record)
+							require.GreaterOrEqual(t, time.Since(started), 30*time.Millisecond)
+							require.Equal(t, string(flow.StateEmailSent), responses[len(responses)-1]["state"])
+
+							fetched, response, err := testhelpers.NewSDKCustomClient(public, s.client).FrontendAPI.GetLoginFlow(ctx).Id(s.flowID).Execute()
+							require.NoError(t, err)
+							require.Equal(t, http.StatusOK, response.StatusCode)
+							fetchedBody, err := json.Marshal(fetched)
+							require.NoError(t, err)
+							responses = append(responses, normalize(t, s, address, string(fetchedBody)))
+						}
+
+						for attempt := 0; attempt < 6; attempt++ {
+							started := time.Now()
+							submitLogin(ctx, t, s, tc.apiType, func(v *url.Values) {
+								v.Set("identifier", address)
+								v.Set("code", "invalid-code")
+							}, false, record)
+							require.GreaterOrEqual(t, time.Since(started), 30*time.Millisecond)
+							if attempt == 5 {
+								require.Contains(t, fmt.Sprint(responses[len(responses)-1]), "The request was submitted too often.")
+							} else {
+								require.Contains(t, fmt.Sprint(responses[len(responses)-1]), "The login code is invalid or has already been used. Please try again.")
+							}
+						}
+						if expected == nil {
+							expected = responses
+						} else {
+							for phase := range expected {
+								require.Equal(t, expected[phase], responses[phase], "response phase %d", phase)
+							}
+						}
+
+						messages, total, _, err := reg.CourierPersister().ListMessages(ctx, courier.ListCourierMessagesParameters{Recipient: address}, nil)
+						require.NoError(t, err)
+						if accountType == "code account" {
+							require.EqualValues(t, 2, total)
+						} else {
+							require.Zero(t, total)
+							require.Empty(t, messages)
+						}
+						response, err := s.client.Get(public.URL + session.RouteWhoami)
+						require.NoError(t, err)
+						require.Equal(t, http.StatusUnauthorized, response.StatusCode)
+						require.NoError(t, response.Body.Close())
+					})
+				}
+			})
+
+			t.Run("case=mitigation preserves valid login and legacy fallback", func(t *testing.T) {
+				conf.MustSet(ctx, config.ViperKeySecurityAccountEnumerationMitigate, true)
+				conf.MustSet(ctx, config.ViperKeySecurityLoginCodeMinimumDuration, "30ms")
+				returnTo := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					w.WriteHeader(http.StatusOK)
+				}))
+				t.Cleanup(returnTo.Close)
+				previousReturnTo := conf.SelfServiceBrowserDefaultReturnTo(ctx).String()
+				conf.MustSet(ctx, config.ViperKeySelfServiceBrowserDefaultReturnTo, returnTo.URL)
+				t.Cleanup(func() {
+					conf.MustSet(ctx, config.ViperKeySecurityAccountEnumerationMitigate, nil)
+					conf.MustSet(ctx, config.ViperKeySecurityLoginCodeMinimumDuration, nil)
+					conf.MustSet(ctx, config.ViperKeyCodeConfigMissingCredentialFallbackEnabled, nil)
+					conf.MustSet(ctx, config.ViperKeySelfServiceBrowserDefaultReturnTo, previousReturnTo)
+				})
+				for _, fallback := range []bool{false, true} {
+					t.Run(fmt.Sprintf("fallback=%t", fallback), func(t *testing.T) {
+						conf.MustSet(ctx, config.ViperKeyCodeConfigMissingCredentialFallbackEnabled, fallback)
+						user := createIdentity(ctx, t, reg, false)
+						if fallback {
+							delete(user.Credentials, identity.CredentialsTypeCodeAuth)
+							require.NoError(t, reg.PrivilegedIdentityPool().UpdateIdentity(ctx, user))
+						}
+						s := createLoginFlowWithIdentity(ctx, t, public, tc.apiType, user)
+						address := gjson.Get(user.Traits.String(), "email").String()
+						submitLogin(ctx, t, s, tc.apiType, func(v *url.Values) {
+							v.Set("identifier", address)
+						}, false, nil)
+						message := testhelpers.CourierExpectMessage(ctx, t, reg, address, "Login to your account")
+						loginCode := testhelpers.CourierExpectCodeInMessage(t, message, 1)
+						require.NotEmpty(t, loginCode)
+						submitLogin(ctx, t, s, tc.apiType, func(v *url.Values) {
+							v.Set("code", loginCode)
+						}, true, nil)
+					})
+				}
+			})
+
+			t.Run("case=mitigation preserves required identifier validation", func(t *testing.T) {
+				conf.MustSet(ctx, config.ViperKeySecurityAccountEnumerationMitigate, true)
+				t.Cleanup(func() {
+					conf.MustSet(ctx, config.ViperKeySecurityAccountEnumerationMitigate, nil)
+				})
+				s := createLoginFlowWithIdentity(ctx, t, public, tc.apiType, nil)
+				submitLogin(ctx, t, s, tc.apiType, func(v *url.Values) {
+					v.Set("identifier", "")
+				}, false, nil)
+				require.NotEqual(t, string(flow.StateEmailSent), gjson.Get(s.body, "state").String())
+				require.Contains(t, s.body, "Property identifier is missing.")
+			})
+
+			t.Run("case=mitigation excludes refresh and second factor", func(t *testing.T) {
+				conf.MustSet(ctx, config.ViperKeySecurityAccountEnumerationMitigate, true)
+				conf.MustSet(ctx, config.ViperKeyCodeConfigMissingCredentialFallbackEnabled, false)
+				t.Cleanup(func() {
+					conf.MustSet(ctx, config.ViperKeySecurityAccountEnumerationMitigate, nil)
+					conf.MustSet(ctx, config.ViperKeyCodeConfigMissingCredentialFallbackEnabled, nil)
+					conf.MustSet(ctx, config.ViperKeySelfServiceStrategyConfig+".code.passwordless_enabled", true)
+					conf.MustSet(ctx, config.ViperKeySelfServiceStrategyConfig+".code.mfa_enabled", false)
+				})
+				for _, mfa := range []bool{false, true} {
+					t.Run(fmt.Sprintf("mfa=%t", mfa), func(t *testing.T) {
+						conf.MustSet(ctx, config.ViperKeySelfServiceStrategyConfig+".code.passwordless_enabled", !mfa)
+						conf.MustSet(ctx, config.ViperKeySelfServiceStrategyConfig+".code.mfa_enabled", mfa)
+						user := createIdentity(ctx, t, reg, false)
+						var client *http.Client
+						if tc.apiType == ApiTypeNative {
+							client = testhelpers.NewHTTPClientWithIdentitySessionToken(t, ctx, reg, user)
+						} else {
+							client = testhelpers.NewHTTPClientWithIdentitySessionCookieLocalhost(t, ctx, reg, user)
+						}
+						opts := []testhelpers.InitFlowWithOption{}
+						if mfa {
+							opts = append(opts, testhelpers.InitFlowWithAAL("aal2"), testhelpers.InitFlowWithVia("email"))
+						}
+						var f *oryClient.LoginFlow
+						if tc.apiType == ApiTypeNative {
+							f = testhelpers.InitializeLoginFlowViaAPI(t, client, public, !mfa, opts...)
+						} else {
+							f = testhelpers.InitializeLoginFlowViaBrowser(t, client, public, !mfa, tc.apiType == ApiTypeSPA, false, false, opts...)
+						}
+						s := &state{flowID: f.GetId(), identity: user, client: client, testServer: public}
+						submitLogin(ctx, t, s, tc.apiType, func(v *url.Values) {
+							v.Set("identifier", testhelpers.RandomEmail())
+						}, false, nil)
+						require.Contains(t, s.body, "account does not exist or has not setup sign in with code")
+						require.NotEqual(t, string(flow.StateEmailSent), gjson.Get(s.body, "state").String())
+					})
+				}
+			})
+
 			t.Run("case=should not be able to use valid code after 5 attempts", func(t *testing.T) {
 				s := createLoginFlow(ctx, t, public, tc.apiType, false)
 
